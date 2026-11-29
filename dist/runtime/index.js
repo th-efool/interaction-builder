@@ -501,12 +501,17 @@ function isStructuredToolFailure(value) {
   const record = value;
   return record.ok === false || record.success === false || record.isError === true;
 }
-function toStructuredToolError(toolName, err) {
+function describeToolFailure(err) {
   const rawCode = typeof err?.code === "string" ? err.code : "";
   const rawMessage = err instanceof Error ? err.message : typeof err === "string" ? err : "Tool execution failed";
   const isZod = err instanceof Error && (err.name === "ZodError" || Array.isArray(err.issues));
   const code = rawCode || (isZod ? "VALIDATION_ERROR" : /^[A-Z][A-Z0-9_]+$/.test(rawMessage) ? rawMessage : "TOOL_EXECUTION_ERROR");
   const message = rawMessage || code;
+  const reason = /^[A-Z][A-Z0-9_]+$/.test(message) ? `Action could not be completed (${code}).` : message;
+  return { code, reason, message };
+}
+function toStructuredToolError(toolName, err) {
+  const { code, reason, message } = describeToolFailure(err);
   return {
     ok: false,
     success: false,
@@ -514,7 +519,8 @@ function toStructuredToolError(toolName, err) {
     toolName,
     code,
     error: message,
-    message
+    message,
+    reason
   };
 }
 async function runAssistantTurn(opts) {
@@ -1607,6 +1613,7 @@ export {
   createCompositeTelemetry,
   createInteractionHandlers,
   createMemoryInteractionRepository,
+  describeToolFailure,
   deterministicUuid,
   isFatalRunError,
   isJournalInfrastructureError,

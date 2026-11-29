@@ -33,6 +33,12 @@ export interface StructuredToolErrorResult {
 export declare function isJournalInfrastructureError(err: unknown): boolean;
 export declare function isFatalRunError(err: unknown, signal?: AbortSignal, depth?: number): boolean;
 export declare function isStructuredToolFailure(value: unknown): boolean;
+export interface ToolFailureDescription {
+    code: string;
+    reason: string;
+    message: string;
+}
+export declare function describeToolFailure(err: unknown): ToolFailureDescription;
 export declare function toStructuredToolError(toolName: string, err: unknown): StructuredToolErrorResult;
 export interface InteractionModelAdapter {
     executeTurn(input: InteractionModelTurnInput): Promise<InteractionModelTurnOutput>;

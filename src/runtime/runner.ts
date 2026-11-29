@@ -92,7 +92,13 @@ export function isStructuredToolFailure(value: unknown): boolean {
   return record.ok === false || record.success === false || record.isError === true;
 }
 
-export function toStructuredToolError(toolName: string, err: unknown): StructuredToolErrorResult {
+export interface ToolFailureDescription {
+  code: string;
+  reason: string;
+  message: string;
+}
+
+export function describeToolFailure(err: unknown): ToolFailureDescription {
   const rawCode = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : '';
   const rawMessage =
     err instanceof Error
@@ -107,6 +113,12 @@ export function toStructuredToolError(toolName: string, err: unknown): Structure
     rawCode ||
     (isZod ? 'VALIDATION_ERROR' : /^[A-Z][A-Z0-9_]+$/.test(rawMessage) ? rawMessage : 'TOOL_EXECUTION_ERROR');
   const message = rawMessage || code;
+  const reason = /^[A-Z][A-Z0-9_]+$/.test(message) ? `Action could not be completed (${code}).` : message;
+  return { code, reason, message };
+}
+
+export function toStructuredToolError(toolName: string, err: unknown): StructuredToolErrorResult {
+  const { code, reason, message } = describeToolFailure(err);
 
   return {
     ok: false,
@@ -116,7 +128,8 @@ export function toStructuredToolError(toolName: string, err: unknown): Structure
     code,
     error: message,
     message,
-  };
+    reason,
+  } as StructuredToolErrorResult & { reason: string };
 }
 
 export interface InteractionModelAdapter {
