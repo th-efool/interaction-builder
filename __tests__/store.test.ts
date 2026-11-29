@@ -204,8 +204,11 @@ describe('interaction store', () => {
     expect(storeTab2.getState().view.intent).toBe('initial');
 
     // 1. User sends message in Tab 1
-    const sendOk = await storeTab1.sendMessage([{ type: 'text', text: 'Please refine intent' }]);
-    expect(sendOk).toBe(true);
+    const sendRes = await storeTab1.sendMessage([{ type: 'text', text: 'Please refine intent' }]);
+    expect(sendRes.ok).toBe(true);
+    if (sendRes.ok) {
+      expect(sendRes.message.parts).toEqual([{ type: 'text', text: 'Please refine intent' }]);
+    }
 
     // 2. Assistant edits workspace on server
     server.revision += 1;
@@ -339,6 +342,147 @@ describe('interaction store', () => {
     expect(store.getState().revision).toBe(2);
     expect(store.getState().view.intent).toBe('my-action');
     expect(store.getState().lastError).toBeNull();
+
+    store.disconnect();
+  });
+
+  it('normal SSE close reopens from cursor without resnapshotting or wiping older messages', async () => {
+    const olderMessages = Array.from({ length: 55 }, (_, idx) => ({
+      id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+      role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      parts: [{ type: 'text' as const, text: `Message ${idx + 1}` }],
+      sequence: idx + 1,
+      runId: null,
+    }));
+
+    let getWorkspaceCalls = 0;
+    const openedCursors: number[] = [];
+    let emitEvent: (event: unknown) => void = () => undefined;
+    let closeStreamCb: (info?: { normal?: boolean }) => void = () => undefined;
+
+    const transport: InteractionTransport<V> = {
+      getWorkspace: async () => {
+        getWorkspaceCalls += 1;
+        // Server snapshot returns only newest 50 messages on initial load / resnapshot
+        return {
+          workspaceId: WS,
+          revision: 1,
+          cursor: getWorkspaceCalls === 1 ? 50 : 56,
+          snapshot: { intent: 'steady' },
+          messages: getWorkspaceCalls === 1 ? olderMessages.slice(0, 50) : olderMessages.slice(5, 55),
+        };
+      },
+      commit: async () => ({
+        revision: 1,
+        cursor: 55,
+        snapshot: { intent: 'steady' },
+        receipt: { receiptId: 'r', summary: 'ok' },
+      }),
+      openEvents: (cursor, onEvent, onClose) => {
+        openedCursors.push(cursor);
+        emitEvent = onEvent;
+        closeStreamCb = onClose;
+        return () => undefined;
+      },
+    };
+
+    const store = createInteractionStore<V>({
+      workspaceId: WS,
+      initialView: { intent: '' },
+      transport,
+      reconnectDelayMs: 5,
+    });
+    await store.connect();
+    expect(getWorkspaceCalls).toBe(1);
+    expect(openedCursors).toEqual([50]);
+    expect(store.getState().messages).toHaveLength(50);
+
+    // Stream delivers messages 51..55
+    for (let i = 50; i < 55; i++) {
+      emitEvent({
+        protocolVersion: 1,
+        eventId: crypto.randomUUID(),
+        workspaceId: WS,
+        sequence: i + 1,
+        type: 'message.accepted',
+        payload: { message: olderMessages[i] },
+      });
+    }
+    expect(store.getState().sequence).toBe(55);
+    expect(store.getState().messages).toHaveLength(55);
+
+    // Normal bounded SSE close: reopens from cursor 55 with NO getWorkspace() call and keeps connection live
+    closeStreamCb({ normal: true });
+    expect(store.getState().connection).toBe('live');
+    await tick();
+    await tick();
+    expect(getWorkspaceCalls).toBe(1);
+    expect(openedCursors).toEqual([50, 55]);
+    expect(store.getState().messages).toHaveLength(55);
+    expect(store.getState().messages[0]?.id).toBe(olderMessages[0]?.id);
+
+    // Even if an abnormal close later triggers resnapshot (which returns only 50 newest), older messages 1..5 are preserved
+    closeStreamCb({ normal: false });
+    await new Promise(r => setTimeout(r, 20));
+    expect(getWorkspaceCalls).toBe(2);
+    expect(store.getState().messages).toHaveLength(55);
+    expect(store.getState().messages[0]?.id).toBe(olderMessages[0]?.id);
+    expect(store.getState().messages[54]?.id).toBe(olderMessages[54]?.id);
+
+    store.disconnect();
+  });
+
+  it('sendMessage surfaces server error details and returns accepted message for optimistic rendering', async () => {
+    let shouldFail = true;
+    const store = createInteractionStore<V>({
+      workspaceId: WS,
+      initialView: { intent: 'a' },
+      initialRevision: 0,
+      transport: {
+        getWorkspace: async () => ({ workspaceId: WS, revision: 0, cursor: 0, snapshot: { intent: 'a' } }),
+        commit: async () => ({
+          revision: 1,
+          cursor: 1,
+          snapshot: { intent: 'a' },
+          receipt: { receiptId: 'r', summary: 'ok' },
+        }),
+        openEvents: () => () => undefined,
+        sendMessage: async body => {
+          if (shouldFail) {
+            throw new TransportError(429, 'MESSAGE_QUEUE_FULL', 'Five messages are waiting. Retry after one is handled.');
+          }
+          return {
+            cursor: 1,
+            message: {
+              id: body.id,
+              role: 'user',
+              parts: body.parts,
+              sequence: 1,
+              runId: null,
+            },
+          };
+        },
+      },
+    });
+    await store.connect();
+
+    const failed = await store.sendMessage([{ type: 'text', text: 'Hello' }]);
+    expect(failed).toEqual({
+      ok: false,
+      error: {
+        code: 'MESSAGE_QUEUE_FULL',
+        message: 'Five messages are waiting. Retry after one is handled.',
+        status: 429,
+      },
+    });
+    expect(store.getState().messages).toHaveLength(0);
+    expect(store.getState().lastError?.code).toBe('MESSAGE_QUEUE_FULL');
+
+    shouldFail = false;
+    const okRes = await store.sendMessage([{ type: 'text', text: 'Hello again' }]);
+    expect(okRes.ok).toBe(true);
+    expect(store.getState().messages).toHaveLength(1);
+    expect(store.getState().messages[0]?.parts).toEqual([{ type: 'text', text: 'Hello again' }]);
 
     store.disconnect();
   });

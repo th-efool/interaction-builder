@@ -52,7 +52,7 @@ export declare function useDispatchAction<Action = unknown>(): (action: Action, 
 export declare function useSendMessage(): (text: string, entityRefs?: Array<{
     entity: EntityRef;
     label: string;
-}>) => Promise<boolean>;
+}>) => Promise<import("..").SendMessageResult>;
 export declare function useRunAssistant(): () => Promise<boolean>;
 export interface InteractionHistoryState<View = unknown> {
     undo: () => boolean;

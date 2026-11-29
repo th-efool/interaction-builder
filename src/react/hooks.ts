@@ -85,7 +85,9 @@ export function useSendMessage() {
   return useCallback(
     async (text: string, entityRefs: Array<{ entity: EntityRef; label: string }> = []) => {
       const trimmed = text.trim();
-      if (!trimmed && entityRefs.length === 0) return false;
+      if (!trimmed && entityRefs.length === 0) {
+        return { ok: false as const, error: { code: 'EMPTY_MESSAGE', message: 'EMPTY_MESSAGE' } };
+      }
       const parts: unknown[] = [];
       if (trimmed) {
         parts.push({ type: 'text', text: trimmed });

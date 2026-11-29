@@ -18,10 +18,104 @@ export interface InteractionModelTurnInput {
 export interface InteractionModelTurnOutput {
   text: string;
   stepsCount: number;
+  hadToolError?: boolean;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;
     totalTokens?: number;
+  };
+}
+
+export interface StructuredToolErrorResult {
+  ok: false;
+  success: false;
+  isError: true;
+  toolName: string;
+  code: string;
+  error: string;
+  message: string;
+}
+
+const JOURNAL_ERROR_SYMBOL = Symbol.for('interaction-builder.journal-error');
+
+function markJournalInfrastructureError(err: unknown): unknown {
+  if (err && typeof err === 'object') {
+    try {
+      Object.defineProperty(err, JOURNAL_ERROR_SYMBOL, { value: true, enumerable: false });
+    } catch {
+      // Ignore frozen error objects
+    }
+  }
+  return err;
+}
+
+export function isJournalInfrastructureError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as Record<symbol, unknown>)[JOURNAL_ERROR_SYMBOL] === true);
+}
+
+const FATAL_RUN_ERROR_CODES = new Set([
+  'RUN_CANCELED',
+  'RUN_ABORTED',
+  'LEASE_LOST',
+  'FENCE_EXPIRED',
+  'DIVERGENT_REPLAY',
+]);
+
+export function isFatalRunError(err: unknown, signal?: AbortSignal, depth = 0): boolean {
+  if (signal?.aborted) return true;
+  if (isJournalInfrastructureError(err)) return true;
+  if (!err || depth > 3) return false;
+
+  const name = err instanceof Error ? err.name : typeof (err as { name?: unknown })?.name === 'string' ? (err as { name: string }).name : '';
+  if (name === 'AbortError') return true;
+
+  const code = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : '';
+  if (code && FATAL_RUN_ERROR_CODES.has(code)) return true;
+
+  const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  if (message && (FATAL_RUN_ERROR_CODES.has(message) || message.startsWith('DIVERGENT_REPLAY'))) {
+    return true;
+  }
+
+  if (typeof err === 'object' && 'cause' in err) {
+    const cause = (err as { cause?: unknown }).cause;
+    if (cause && cause !== err) {
+      return isFatalRunError(cause, signal, depth + 1);
+    }
+  }
+  return false;
+}
+
+export function isStructuredToolFailure(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as { ok?: unknown; success?: unknown; isError?: unknown };
+  return record.ok === false || record.success === false || record.isError === true;
+}
+
+export function toStructuredToolError(toolName: string, err: unknown): StructuredToolErrorResult {
+  const rawCode = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : '';
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+      ? err
+      : 'Tool execution failed';
+  const isZod =
+    err instanceof Error &&
+    (err.name === 'ZodError' || Array.isArray((err as { issues?: unknown }).issues));
+  const code =
+    rawCode ||
+    (isZod ? 'VALIDATION_ERROR' : /^[A-Z][A-Z0-9_]+$/.test(rawMessage) ? rawMessage : 'TOOL_EXECUTION_ERROR');
+  const message = rawMessage || code;
+
+  return {
+    ok: false,
+    success: false,
+    isError: true,
+    toolName,
+    code,
+    error: message,
+    message,
   };
 }
 
@@ -124,7 +218,7 @@ export async function runAssistantTurn<State>(
     if (!trigger) throw new Error('TRIGGERING_MESSAGE_NOT_FOUND');
     const eligible = page.filter(m => m.sequence <= trigger.sequence);
     if (eligible.length >= Math.min(20, page.length)) {
-      history = eligible.slice(0, 20);
+      history = eligible.slice(-20);
     } else {
       history = await repo.listMessages({ workspaceId, ownerId, beforeSequence: trigger.sequence + 1, limit: 20 });
     }
@@ -174,7 +268,17 @@ Instructions:
   // Load existing journal steps for replay recovery
   const journaledSteps = runId ? await repo.listSteps({ runId }) : [];
   let toolInvocationIndex = 0;
-  let lastToolError: unknown = null;
+  let hadToolFailure = false;
+  let completedToolCount = 0;
+  const completedToolSummaries: string[] = [];
+
+  const recordCompletedToolOutput = (out: unknown) => {
+    completedToolCount += 1;
+    if (out && typeof out === 'object' && typeof (out as { summary?: unknown }).summary === 'string') {
+      const summary = (out as { summary: string }).summary.trim();
+      if (summary) completedToolSummaries.push(summary);
+    }
+  };
 
   const onToolStep = async (
     toolName: string,
@@ -201,27 +305,91 @@ Instructions:
         );
       }
       if (existing.state === 'completed') {
+        if (isStructuredToolFailure(existing.result)) {
+          hadToolFailure = true;
+        } else {
+          recordCompletedToolOutput(existing.result);
+        }
         return existing.result;
       }
     }
 
     if (runId && leaseToken && !existing) {
-      await repo.recordStep({
-        runId,
-        leaseToken,
-        ordinal: currentOrdinal,
-        kind: 'tool_call',
-        toolName,
-        inputHash,
-        inputPayload,
-        state: 'started',
-        effectKey: requestId,
-      });
+      try {
+        await repo.recordStep({
+          runId,
+          leaseToken,
+          ordinal: currentOrdinal,
+          kind: 'tool_call',
+          toolName,
+          inputHash,
+          inputPayload,
+          state: 'started',
+          effectKey: requestId,
+        });
+      } catch (journalErr) {
+        throw markJournalInfrastructureError(journalErr);
+      }
     }
 
+    let res: unknown;
     try {
-      const res = await actionFn({ ordinal: currentOrdinal, requestId: requestId ?? '' });
+      res = await actionFn({ ordinal: currentOrdinal, requestId: requestId ?? '' });
+    } catch (err: any) {
+      if (isFatalRunError(err, opts.signal)) {
+        if (runId && leaseToken) {
+          try {
+            await repo.recordStep({
+              runId,
+              leaseToken,
+              ordinal: currentOrdinal,
+              kind: 'tool_call',
+              toolName,
+              inputHash,
+              inputPayload,
+              state: 'failed',
+              error: err.message ?? String(err),
+              effectKey: requestId,
+            });
+          } catch {
+            // Preserve original fatal error if lease/fence also expired
+          }
+        }
+        throw err;
+      }
+
+      hadToolFailure = true;
+      const structuredError = toStructuredToolError(toolName, err);
       if (runId && leaseToken) {
+        try {
+          await repo.recordStep({
+            runId,
+            leaseToken,
+            ordinal: currentOrdinal,
+            kind: 'tool_call',
+            toolName,
+            inputHash,
+            inputPayload,
+            state: 'failed',
+            result: structuredError,
+            error: structuredError.error,
+            effectKey: requestId,
+          });
+        } catch (journalErr) {
+          throw markJournalInfrastructureError(journalErr);
+        }
+      }
+      throw err;
+    }
+
+    if (isStructuredToolFailure(res)) {
+      hadToolFailure = true;
+    } else {
+      recordCompletedToolOutput(res);
+    }
+
+    if (runId && leaseToken) {
+      try {
         await repo.recordStep({
           runId,
           leaseToken,
@@ -234,31 +402,16 @@ Instructions:
           result: res,
           effectKey: requestId,
         });
+      } catch (journalErr) {
+        throw markJournalInfrastructureError(journalErr);
       }
-      return res;
-    } catch (err: any) {
-      lastToolError = err;
-      if (runId && leaseToken) {
-        await repo.recordStep({
-          runId,
-          leaseToken,
-          ordinal: currentOrdinal,
-          kind: 'tool_call',
-          toolName,
-          inputHash,
-          inputPayload,
-          state: 'failed',
-          error: err.message ?? String(err),
-          effectKey: requestId,
-        });
-      }
-      throw err;
     }
+    return res;
   };
 
   const runFence = runId && leaseToken ? { runId, leaseToken } : undefined;
 
-  const tools = opts.createTools({
+  const rawTools = opts.createTools({
     workspaceId,
     ownerId,
     repo,
@@ -267,6 +420,37 @@ Instructions:
     runFence,
     onToolStep,
   });
+
+  const tools: Record<string, any> = {};
+  for (const [toolName, toolDef] of Object.entries(rawTools)) {
+    if (toolDef && typeof toolDef.execute === 'function') {
+      const origExecute = toolDef.execute;
+      tools[toolName] = {
+        ...toolDef,
+        execute: async (...args: any[]) => {
+          if (opts.signal?.aborted) throw new Error('RUN_ABORTED');
+          const invocationsBefore = toolInvocationIndex;
+          try {
+            const out = await origExecute(...args);
+            if (isStructuredToolFailure(out)) {
+              hadToolFailure = true;
+            } else if (toolInvocationIndex === invocationsBefore) {
+              recordCompletedToolOutput(out);
+            }
+            return out;
+          } catch (err) {
+            if (isFatalRunError(err, opts.signal)) {
+              throw err;
+            }
+            hadToolFailure = true;
+            return toStructuredToolError(toolName, err);
+          }
+        },
+      };
+    } else {
+      tools[toolName] = toolDef;
+    }
+  }
 
   if (runId && leaseToken) {
     await repo.recordStep({
@@ -293,9 +477,7 @@ Instructions:
       maxSteps: opts.maxSteps,
     });
 
-    if (lastToolError) {
-      throw lastToolError;
-    }
+    if (opts.signal?.aborted) throw new Error('RUN_ABORTED');
 
     if (runId && leaseToken) {
       await repo.recordStep({
@@ -318,32 +500,53 @@ Instructions:
       });
     }
     if (runId && leaseToken) {
-      await repo.recordStep({
-        runId,
-        leaseToken,
-        ordinal: 0,
-        kind: 'model_call',
-        state: 'failed',
-        error: err.message ?? String(err),
-      });
+      try {
+        await repo.recordStep({
+          runId,
+          leaseToken,
+          ordinal: 0,
+          kind: 'model_call',
+          state: 'failed',
+          error: err.message ?? String(err),
+        });
+      } catch {
+        // Preserve original fatal/provider error if lease was lost simultaneously
+      }
     }
     throw err;
   }
 
-  const responseText = result.text.trim();
-  let assistantMessageId: string | null = null;
-
-  if (responseText) {
-    assistantMessageId = crypto.randomUUID();
-    await repo.appendMessage({
-      workspaceId,
-      ownerId,
-      id: assistantMessageId,
-      role: 'assistant',
-      parts: [{ type: 'text', text: responseText }],
-      runId: runId ?? null,
-    });
+  if (opts.signal?.aborted) throw new Error('RUN_ABORTED');
+  if (runId && leaseToken) {
+    const currentRun = await repo.getRun({ runId, workspaceId });
+    if (currentRun?.status === 'canceled') throw new Error('RUN_CANCELED');
   }
+
+  const anyToolFailed = hadToolFailure || Boolean(result.hadToolError);
+  let responseText = result.text.trim();
+  if (!responseText) {
+    if (anyToolFailed) {
+      responseText =
+        completedToolCount > 0
+          ? "I applied part of your request, but ran into an issue finishing the rest. Please try again or tell me what to adjust."
+          : "I ran into an issue applying that change and couldn't finish. Please try again or tell me what you'd like to adjust.";
+    } else if (completedToolCount > 0) {
+      const summary = completedToolSummaries.join(' ').trim();
+      responseText = summary ? `Done. ${summary}` : 'Done. Updated your workspace.';
+    } else {
+      responseText = "I couldn't put together a reply just now. Please try again or tell me how you'd like to proceed.";
+    }
+  }
+
+  const assistantMessageId = crypto.randomUUID();
+  await repo.appendMessage({
+    workspaceId,
+    ownerId,
+    id: assistantMessageId,
+    role: 'assistant',
+    parts: [{ type: 'text', text: responseText }],
+    runId: runId ?? null,
+  });
 
   if (runId && opts.telemetry) {
     opts.telemetry.onTurnEnd?.({

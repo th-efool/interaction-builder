@@ -1,8 +1,11 @@
 import { generateText, streamText, stepCountIs, type LanguageModel, type ModelMessage } from 'ai';
-import type {
-  InteractionModelAdapter,
-  InteractionModelTurnInput,
-  InteractionModelTurnOutput,
+import {
+  isFatalRunError,
+  isStructuredToolFailure,
+  toStructuredToolError,
+  type InteractionModelAdapter,
+  type InteractionModelTurnInput,
+  type InteractionModelTurnOutput,
 } from '../../runtime/runner';
 
 export interface AiSdkAdapterOptions {
@@ -28,6 +31,7 @@ export function createAiSdkModelAdapter(
       }));
 
       let fatalToolError: unknown = null;
+      let hadToolError = false;
       const ac = new AbortController();
       const abortSignal = AbortSignal.any([
         ac.signal,
@@ -46,12 +50,20 @@ export function createAiSdkModelAdapter(
               options?.onToolCallStart?.(name, context?.toolCallId);
               try {
                 const out = await origExecute(args, context);
+                if (isStructuredToolFailure(out)) {
+                  hadToolError = true;
+                }
                 options?.onToolCallEnd?.(name, context?.toolCallId);
                 return out;
               } catch (err) {
-                fatalToolError = err;
-                ac.abort(err);
-                throw err;
+                if (isFatalRunError(err, abortSignal)) {
+                  fatalToolError = err;
+                  ac.abort(err);
+                  throw err;
+                }
+                hadToolError = true;
+                options?.onToolCallEnd?.(name, context?.toolCallId);
+                return toStructuredToolError(name, err);
               }
             },
           };
@@ -85,6 +97,7 @@ export function createAiSdkModelAdapter(
           return {
             text: fullText,
             stepsCount: steps?.length ?? 1,
+            ...(hadToolError ? { hadToolError: true } : {}),
             usage: streamUsage ? {
               promptTokens: streamUsage.promptTokens ?? streamUsage.inputTokens?.total,
               completionTokens: streamUsage.completionTokens ?? streamUsage.outputTokens?.total,
@@ -121,6 +134,7 @@ export function createAiSdkModelAdapter(
       return {
         text: result.text,
         stepsCount: result.steps?.length ?? 1,
+        ...(hadToolError ? { hadToolError: true } : {}),
         usage: resUsage ? {
           promptTokens: resUsage.promptTokens ?? resUsage.inputTokens?.total,
           completionTokens: resUsage.completionTokens ?? resUsage.outputTokens?.total,

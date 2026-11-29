@@ -1,6 +1,7 @@
 import {
   type CommitResponse,
   type InteractionTransport,
+  type StreamCloseInfo,
   TransportError,
   type WorkspaceSnapshot,
 } from './store';
@@ -14,7 +15,7 @@ export interface HttpTransportOptions {
 export function parseSseStream(
   stream: ReadableStream<Uint8Array>,
   onEvent: (event: unknown) => void,
-  onClose: () => void
+  onClose: (info?: StreamCloseInfo) => void
 ): void {
   const reader = stream.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -60,6 +61,7 @@ export function parseSseStream(
   }
 
   void (async () => {
+    let closeInfo: StreamCloseInfo = { normal: false };
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -74,12 +76,29 @@ export function parseSseStream(
         buffer += '\n\n';
         processBuffer();
       }
-    } catch {
+      closeInfo = { normal: true };
+    } catch (error) {
       // Reader canceled or network abort
+      closeInfo = { normal: false, error };
     } finally {
-      onClose();
+      onClose(closeInfo);
     }
   })();
+}
+
+async function readErrorResponse(res: Response, fallbackCode: string): Promise<TransportError> {
+  let code = fallbackCode;
+  let message: string | undefined;
+  try {
+    const body = (await res.json()) as { code?: string; message?: string };
+    if (body?.code) code = body.code;
+    if (typeof body?.message === 'string' && body.message.trim()) {
+      message = body.message;
+    }
+  } catch {
+    // ignore
+  }
+  return new TransportError(res.status, code, message);
 }
 
 export function createHttpTransport<View>(opts: HttpTransportOptions): InteractionTransport<View> {
@@ -95,14 +114,7 @@ export function createHttpTransport<View>(opts: HttpTransportOptions): Interacti
       });
 
       if (!res.ok) {
-        let code = 'NETWORK_ERROR';
-        try {
-          const body = (await res.json()) as { code?: string };
-          if (body?.code) code = body.code;
-        } catch {
-          // ignore
-        }
-        throw new TransportError(res.status, code);
+        throw await readErrorResponse(res, 'NETWORK_ERROR');
       }
 
       const body = (await res.json()) as WorkspaceSnapshot<View>;
@@ -120,14 +132,7 @@ export function createHttpTransport<View>(opts: HttpTransportOptions): Interacti
       });
 
       if (!res.ok) {
-        let code = 'INVALID_ACTION';
-        try {
-          const body = (await res.json()) as { code?: string };
-          if (body?.code) code = body.code;
-        } catch {
-          // ignore
-        }
-        throw new TransportError(res.status, code);
+        throw await readErrorResponse(res, 'INVALID_ACTION');
       }
 
       const body = (await res.json()) as CommitResponse<View>;
@@ -145,14 +150,7 @@ export function createHttpTransport<View>(opts: HttpTransportOptions): Interacti
       });
 
       if (!res.ok) {
-        let code = 'INVALID_ACTION';
-        try {
-          const body = (await res.json()) as { code?: string };
-          if (body?.code) code = body.code;
-        } catch {
-          // ignore
-        }
-        throw new TransportError(res.status, code);
+        throw await readErrorResponse(res, 'INVALID_ACTION');
       }
 
       const body = (await res.json()) as { message: unknown; cursor: number };
@@ -166,22 +164,20 @@ export function createHttpTransport<View>(opts: HttpTransportOptions): Interacti
       });
 
       if (!res.ok) {
-        let code = 'NETWORK_ERROR';
-        try {
-          const body = (await res.json()) as { code?: string };
-          if (body?.code) code = body.code;
-        } catch {
-          // ignore
-        }
-        throw new TransportError(res.status, code);
+        throw await readErrorResponse(res, 'NETWORK_ERROR');
       }
 
       const body = (await res.json()) as { success: boolean; text?: string };
       return body;
     },
 
-    openEvents(cursor: number, onEvent: (event: unknown) => void, onClose: () => void): () => void {
+    openEvents(
+      cursor: number,
+      onEvent: (event: unknown) => void,
+      onClose: (info?: StreamCloseInfo) => void
+    ): () => void {
       const controller = new AbortController();
+      let closedByCaller = false;
 
       void (async () => {
         try {
@@ -195,17 +191,20 @@ export function createHttpTransport<View>(opts: HttpTransportOptions): Interacti
           });
 
           if (!res.ok || !res.body) {
-            onClose();
+            if (!closedByCaller) onClose({ normal: false, status: res.status });
             return;
           }
 
-          parseSseStream(res.body, onEvent, onClose);
-        } catch {
-          onClose();
+          parseSseStream(res.body, onEvent, info => {
+            if (!closedByCaller) onClose(info);
+          });
+        } catch (error) {
+          if (!closedByCaller) onClose({ normal: false, error });
         }
       })();
 
       return () => {
+        closedByCaller = true;
         controller.abort();
       };
     },

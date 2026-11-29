@@ -1,5 +1,5 @@
 import { type LanguageModel } from 'ai';
-import type { InteractionModelAdapter } from '../../runtime/runner';
+import { type InteractionModelAdapter } from '../../runtime/runner';
 export interface AiSdkAdapterOptions {
     maxRetries?: number;
     timeoutMs?: number;

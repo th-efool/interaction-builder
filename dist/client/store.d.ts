@@ -1,5 +1,5 @@
 import { type InteractionClientState } from '../core/reducer';
-import type { InteractionMessage } from '../core/contracts';
+import { type InteractionMessage } from '../core/contracts';
 export interface WorkspaceSnapshot<View> {
     workspaceId: string;
     revision: number;
@@ -16,10 +16,27 @@ export interface CommitResponse<View> {
         summary: string;
     };
 }
+export interface StreamCloseInfo {
+    /** True when the HTTP 200 SSE stream ended cleanly at EOF (e.g. bounded maxMs rotation). */
+    normal?: boolean;
+    status?: number;
+    error?: unknown;
+}
+export type SendMessageResult = {
+    ok: true;
+    message: InteractionMessage;
+} | {
+    ok: false;
+    error: {
+        code: string;
+        message: string;
+        status?: number;
+    };
+};
 export declare class TransportError extends Error {
     status: number;
     code: string;
-    constructor(status: number, code: string);
+    constructor(status: number, code: string, message?: string);
 }
 /** Host/transport-agnostic; default fetch implementation lives in transport.ts. */
 export interface InteractionTransport<View> {
@@ -37,7 +54,7 @@ export interface InteractionTransport<View> {
         text?: string;
     }>;
     /** Open a bounded event stream after `cursor`. Returns closer. onClose fires when stream ends/fails. */
-    openEvents(cursor: number, onEvent: (event: unknown) => void, onClose: () => void): () => void;
+    openEvents(cursor: number, onEvent: (event: unknown) => void, onClose: (info?: StreamCloseInfo) => void): () => void;
 }
 export interface HistoryEntry<View> {
     revision: number;
@@ -62,6 +79,7 @@ export interface StoreState<View> extends InteractionClientState<View> {
     lastError: {
         actionId: string;
         code: string;
+        message?: string;
     } | null;
     isTimeTraveling?: boolean;
 }
@@ -76,7 +94,7 @@ export interface InteractionStore<View> {
         id: string;
         version: number;
     }[]): Promise<boolean>;
-    sendMessage(parts: unknown[]): Promise<boolean>;
+    sendMessage(parts: unknown[]): Promise<SendMessageResult>;
     runAssistant(): Promise<boolean>;
     /** History & Time-Travel */
     getHistory(): StoreHistory<View>;

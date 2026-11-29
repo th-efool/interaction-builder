@@ -156,6 +156,25 @@ function applyJsonPatch(doc, patch) {
 }
 
 // src/core/reducer.ts
+function mergeMessages(existing, incoming) {
+  if (existing.length === 0) return incoming;
+  if (incoming.length === 0) return existing;
+  const incomingById = new Map(incoming.map((m) => [m.id, m]));
+  const merged = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const msg of existing) {
+    merged.push(incomingById.get(msg.id) ?? msg);
+    seen.add(msg.id);
+  }
+  for (const msg of incoming) {
+    if (!seen.has(msg.id)) {
+      merged.push(msg);
+      seen.add(msg.id);
+    }
+  }
+  merged.sort((a, b) => a.sequence - b.sequence);
+  return merged;
+}
 function reduceInteraction(state, input) {
   if (input.kind === "snapshot") {
     if (input.workspaceId !== state.workspaceId) return state;
@@ -164,7 +183,7 @@ function reduceInteraction(state, input) {
       revision: input.revision,
       sequence: input.sequence,
       view: input.view,
-      messages: input.messages,
+      messages: mergeMessages(state.messages, input.messages),
       connection: "live"
     };
   }
@@ -187,24 +206,24 @@ function reduceInteraction(state, input) {
   }
   if (event.type === "message.accepted" && event.payload?.message) {
     const msg = event.payload.message;
-    const messages = state.messages.some((m) => m.id === msg.id) ? state.messages : [...state.messages, msg];
-    return { ...state, sequence: event.sequence, messages };
+    const messages = state.messages.some((m) => m.id === msg.id) ? state.messages.map((m) => m.id === msg.id ? msg : m) : [...state.messages, msg];
+    return { ...state, sequence: event.sequence, messages, connection: "live" };
   }
   if (event.type === "workspace.committed" && event.revision !== void 0) {
     const payload = event.payload;
     if (payload?.patch && state.view) {
       try {
         const nextView = applyJsonPatch(state.view, payload.patch);
-        return { ...state, sequence: event.sequence, revision: event.revision, view: nextView };
+        return { ...state, sequence: event.sequence, revision: event.revision, view: nextView, connection: "live" };
       } catch {
       }
     }
     if (payload?.snapshot !== void 0) {
-      return { ...state, sequence: event.sequence, revision: event.revision, view: payload.snapshot };
+      return { ...state, sequence: event.sequence, revision: event.revision, view: payload.snapshot, connection: "live" };
     }
-    return { ...state, sequence: event.sequence, revision: event.revision };
+    return { ...state, sequence: event.sequence, revision: event.revision, connection: "live" };
   }
-  return { ...state, sequence: event.sequence };
+  return { ...state, sequence: event.sequence, connection: "live" };
 }
 
 // src/client/broadcast.ts
@@ -347,8 +366,8 @@ function createCrossTabCoordinator(opts) {
 
 // src/client/store.ts
 var TransportError = class extends Error {
-  constructor(status, code) {
-    super(code);
+  constructor(status, code, message) {
+    super(message ?? code);
     this.status = status;
     this.code = code;
   }
@@ -378,6 +397,7 @@ function createInteractionStore(opts) {
   };
   const subs = /* @__PURE__ */ new Set();
   let closeStream = null;
+  let streamGeneration = 0;
   let stopped = false;
   let resnapshotting = null;
   let resnapshotAgain = false;
@@ -466,7 +486,7 @@ function createInteractionStore(opts) {
             revision: s.revision,
             sequence: Math.max(s.cursor, state.sequence),
             view: s.snapshot,
-            messages: s.messages ?? state.messages
+            messages: s.messages ? mergeMessages(state.messages, s.messages) : state.messages
           });
         }
       }
@@ -483,8 +503,21 @@ function createInteractionStore(opts) {
   function open() {
     if (stopped) return;
     if (coordinator && !coordinator.isLeader()) return;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const gen = ++streamGeneration;
     closeStream?.();
-    closeStream = transport.openEvents(state.sequence, onServerEvent, onStreamClose);
+    closeStream = transport.openEvents(
+      state.sequence,
+      (event) => {
+        if (gen === streamGeneration) onServerEvent(event);
+      },
+      (info) => {
+        if (gen === streamGeneration) onStreamClose(info);
+      }
+    );
   }
   function onServerEvent(event) {
     reconnectAttempts = 0;
@@ -512,12 +545,25 @@ function createInteractionStore(opts) {
     const jitterFactor = withJitter ? 1 + (Math.random() * 0.3 - 0.15) : 1;
     const finalDelay = Math.max(1, Math.round(capped * jitterFactor));
     reconnectAttempts++;
+    if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
+      timer = null;
       void resnapshot().catch(() => void 0).finally(open);
     }, finalDelay);
   }
-  function onStreamClose() {
-    if (!stopped) scheduleReopen();
+  function onStreamClose(info) {
+    if (stopped) return;
+    if (coordinator && !coordinator.isLeader()) return;
+    if (info?.normal) {
+      reconnectAttempts = 0;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        open();
+      }, 0);
+      return;
+    }
+    scheduleReopen();
   }
   return {
     getState: () => state,
@@ -536,9 +582,9 @@ function createInteractionStore(opts) {
           kind: "snapshot",
           workspaceId,
           revision: opts.initialRevision,
-          sequence: 0,
+          sequence: state.sequence,
           view: opts.initialView,
-          messages: []
+          messages: state.messages
         });
         open();
       } else {
@@ -550,16 +596,20 @@ function createInteractionStore(opts) {
           kind: "snapshot",
           workspaceId,
           revision: s.revision,
-          sequence: s.cursor,
+          sequence: Math.max(s.cursor, state.sequence),
           view: s.snapshot,
-          messages: s.messages ?? []
+          messages: s.messages ? mergeMessages(state.messages, s.messages) : state.messages
         });
         open();
       }
     },
     disconnect() {
       stopped = true;
-      if (timer) clearTimeout(timer);
+      streamGeneration += 1;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       closeStream?.();
       closeStream = null;
       coordinator?.destroy();
@@ -618,10 +668,12 @@ function createInteractionStore(opts) {
         return true;
       } catch (e) {
         const code = e instanceof TransportError ? e.code : "NETWORK";
-        if (code === "CONFLICT" && opts.conflictResolution === "rebase") {
+        let snapshottedOnConflict = false;
+        if ((code === "CONFLICT" || code === "STALE_WORKSPACE") && opts.conflictResolution === "rebase") {
           try {
             await resnapshot();
-            let rebasedAction = action;
+            snapshottedOnConflict = true;
+            const rebasedAction = action;
             if (opts.plan) {
               opts.plan(liveView, action, {
                 actionId,
@@ -636,7 +688,7 @@ function createInteractionStore(opts) {
               { actionId: retryActionId, workspaceId, expectedRevision: liveRevision, entityVersions, action: rebasedAction },
               retryActionId
             );
-            if (res.revision > liveRevision) {
+            if (res.revision > state.revision) {
               viewRevision = res.revision;
               recordViewAdvance(res.revision, res.snapshot, res.receipt.summary, action);
               set({
@@ -645,16 +697,25 @@ function createInteractionStore(opts) {
                 view: res.snapshot,
                 sequence: Math.max(state.sequence, res.cursor),
                 pending: omit(state.pending, actionId),
-                lastReceipt: { actionId: retryActionId, summary: res.receipt.summary },
+                lastReceipt: { actionId, summary: res.receipt.summary },
                 lastError: null,
                 isTimeTraveling: false
               });
-              return true;
+            } else {
+              set({
+                ...state,
+                view: res.snapshot ?? state.view,
+                sequence: Math.max(state.sequence, res.cursor),
+                pending: omit(state.pending, actionId),
+                lastReceipt: { actionId: retryActionId, summary: res.receipt.summary },
+                lastError: null
+              });
             }
+            return true;
           } catch {
           }
         }
-        if (optimisticApplied) {
+        if (optimisticApplied && !snapshottedOnConflict) {
           set({
             ...priorState,
             pending: { ...priorState.pending, [actionId]: "failed" },
@@ -664,20 +725,50 @@ function createInteractionStore(opts) {
           apply({ kind: "request_failed", actionId });
           set({ ...state, lastError: { actionId, code } });
         }
-        if (code === "CONFLICT") void resnapshot().catch(() => void 0);
+        if ((code === "CONFLICT" || code === "STALE_WORKSPACE") && !snapshottedOnConflict) {
+          void resnapshot().catch(() => void 0);
+        }
         return false;
       }
     },
     async sendMessage(parts) {
       const messageId = newId();
-      if (!transport.sendMessage) return false;
+      if (!transport.sendMessage) {
+        const err = { code: "MESSAGE_TRANSPORT_UNAVAILABLE", message: "MESSAGE_TRANSPORT_UNAVAILABLE" };
+        set({ ...state, lastError: { actionId: messageId, ...err } });
+        return { ok: false, error: err };
+      }
       try {
-        await transport.sendMessage({ id: messageId, parts }, messageId);
-        return true;
+        const res = await transport.sendMessage({ id: messageId, parts }, messageId);
+        const parsed = interactionMessageSchema.safeParse(res?.message);
+        const rawMsg = res?.message && typeof res.message === "object" ? res.message : void 0;
+        const acceptedMessage = parsed.success ? parsed.data : {
+          id: typeof rawMsg?.id === "string" && rawMsg.id ? rawMsg.id : messageId,
+          role: rawMsg?.role === "assistant" || rawMsg?.role === "system" ? rawMsg.role : "user",
+          parts: Array.isArray(rawMsg?.parts) ? rawMsg.parts : parts,
+          sequence: typeof rawMsg?.sequence === "number" && rawMsg.sequence > 0 ? rawMsg.sequence : typeof res?.cursor === "number" && res.cursor > 0 ? res.cursor : state.sequence + 1,
+          runId: typeof rawMsg?.runId === "string" ? rawMsg.runId : null
+        };
+        const nextMessages = state.messages.some((m) => m.id === acceptedMessage.id) ? state.messages.map((m) => m.id === acceptedMessage.id ? acceptedMessage : m) : [...state.messages, acceptedMessage];
+        set({
+          ...state,
+          messages: nextMessages,
+          lastError: null
+        });
+        return { ok: true, message: acceptedMessage };
       } catch (e) {
         const code = e instanceof TransportError ? e.code : "NETWORK";
-        set({ ...state, lastError: { actionId: messageId, code } });
-        return false;
+        const status = e instanceof TransportError ? e.status : void 0;
+        let message = code;
+        if (e instanceof TransportError) {
+          if (e.message && e.message !== "Internal error" && e.message !== "Invalid request") {
+            message = e.message;
+          }
+        } else if (e instanceof Error && e.message && e.message !== "Failed to fetch" && !/^network/i.test(e.message)) {
+          message = e.message;
+        }
+        set({ ...state, lastError: { actionId: messageId, code, message } });
+        return { ok: false, error: { code, message, ...status !== void 0 ? { status } : {} } };
       }
     },
     async runAssistant() {
@@ -786,6 +877,7 @@ function parseSseStream(stream, onEvent, onClose) {
     }
   }
   void (async () => {
+    let closeInfo = { normal: false };
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -800,11 +892,26 @@ function parseSseStream(stream, onEvent, onClose) {
         buffer += "\n\n";
         processBuffer();
       }
-    } catch {
+      closeInfo = { normal: true };
+    } catch (error) {
+      closeInfo = { normal: false, error };
     } finally {
-      onClose();
+      onClose(closeInfo);
     }
   })();
+}
+async function readErrorResponse(res, fallbackCode) {
+  let code = fallbackCode;
+  let message;
+  try {
+    const body = await res.json();
+    if (body?.code) code = body.code;
+    if (typeof body?.message === "string" && body.message.trim()) {
+      message = body.message;
+    }
+  } catch {
+  }
+  return new TransportError(res.status, code, message);
 }
 function createHttpTransport(opts) {
   const baseUrl = (opts.baseUrl ?? "/api/interaction/v1").replace(/\/+$/, "");
@@ -817,13 +924,7 @@ function createHttpTransport(opts) {
         headers: { accept: "application/json" }
       });
       if (!res.ok) {
-        let code = "NETWORK_ERROR";
-        try {
-          const body2 = await res.json();
-          if (body2?.code) code = body2.code;
-        } catch {
-        }
-        throw new TransportError(res.status, code);
+        throw await readErrorResponse(res, "NETWORK_ERROR");
       }
       const body = await res.json();
       return body;
@@ -838,13 +939,7 @@ function createHttpTransport(opts) {
         body: JSON.stringify(envelope)
       });
       if (!res.ok) {
-        let code = "INVALID_ACTION";
-        try {
-          const body2 = await res.json();
-          if (body2?.code) code = body2.code;
-        } catch {
-        }
-        throw new TransportError(res.status, code);
+        throw await readErrorResponse(res, "INVALID_ACTION");
       }
       const body = await res.json();
       return body;
@@ -859,13 +954,7 @@ function createHttpTransport(opts) {
         body: JSON.stringify(message)
       });
       if (!res.ok) {
-        let code = "INVALID_ACTION";
-        try {
-          const body2 = await res.json();
-          if (body2?.code) code = body2.code;
-        } catch {
-        }
-        throw new TransportError(res.status, code);
+        throw await readErrorResponse(res, "INVALID_ACTION");
       }
       const body = await res.json();
       return body;
@@ -876,19 +965,14 @@ function createHttpTransport(opts) {
         headers: { "content-type": "application/json" }
       });
       if (!res.ok) {
-        let code = "NETWORK_ERROR";
-        try {
-          const body2 = await res.json();
-          if (body2?.code) code = body2.code;
-        } catch {
-        }
-        throw new TransportError(res.status, code);
+        throw await readErrorResponse(res, "NETWORK_ERROR");
       }
       const body = await res.json();
       return body;
     },
     openEvents(cursor, onEvent, onClose) {
       const controller = new AbortController();
+      let closedByCaller = false;
       void (async () => {
         try {
           const res = await doFetch(`${baseUrl}/workspaces/${workspaceId}/events?after=${cursor}`, {
@@ -900,15 +984,18 @@ function createHttpTransport(opts) {
             signal: controller.signal
           });
           if (!res.ok || !res.body) {
-            onClose();
+            if (!closedByCaller) onClose({ normal: false, status: res.status });
             return;
           }
-          parseSseStream(res.body, onEvent, onClose);
-        } catch {
-          onClose();
+          parseSseStream(res.body, onEvent, (info) => {
+            if (!closedByCaller) onClose(info);
+          });
+        } catch (error) {
+          if (!closedByCaller) onClose({ normal: false, error });
         }
       })();
       return () => {
+        closedByCaller = true;
         controller.abort();
       };
     }
@@ -1024,7 +1111,9 @@ function useSendMessage() {
   return useCallback(
     async (text, entityRefs = []) => {
       const trimmed = text.trim();
-      if (!trimmed && entityRefs.length === 0) return false;
+      if (!trimmed && entityRefs.length === 0) {
+        return { ok: false, error: { code: "EMPTY_MESSAGE", message: "EMPTY_MESSAGE" } };
+      }
       const parts = [];
       if (trimmed) {
         parts.push({ type: "text", text: trimmed });

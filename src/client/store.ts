@@ -1,5 +1,5 @@
-import { reduceInteraction, type InteractionClientState } from '../core/reducer';
-import type { InteractionMessage } from '../core/contracts';
+import { mergeMessages, reduceInteraction, type InteractionClientState } from '../core/reducer';
+import { interactionMessageSchema, type InteractionMessage, type MessagePart } from '../core/contracts';
 import { createCrossTabCoordinator, type CrossTabCoordinator } from './broadcast';
 
 export interface WorkspaceSnapshot<View> {
@@ -17,9 +17,20 @@ export interface CommitResponse<View> {
   receipt: { receiptId: string; summary: string };
 }
 
+export interface StreamCloseInfo {
+  /** True when the HTTP 200 SSE stream ended cleanly at EOF (e.g. bounded maxMs rotation). */
+  normal?: boolean;
+  status?: number;
+  error?: unknown;
+}
+
+export type SendMessageResult =
+  | { ok: true; message: InteractionMessage }
+  | { ok: false; error: { code: string; message: string; status?: number } };
+
 export class TransportError extends Error {
-  constructor(public status: number, public code: string) {
-    super(code);
+  constructor(public status: number, public code: string, message?: string) {
+    super(message ?? code);
   }
 }
 
@@ -30,7 +41,11 @@ export interface InteractionTransport<View> {
   sendMessage?(message: { id: string; parts: unknown[] }, idempotencyKey: string): Promise<{ message: unknown; cursor: number }>;
   runAssistant?(): Promise<{ success: boolean; text?: string }>;
   /** Open a bounded event stream after `cursor`. Returns closer. onClose fires when stream ends/fails. */
-  openEvents(cursor: number, onEvent: (event: unknown) => void, onClose: () => void): () => void;
+  openEvents(
+    cursor: number,
+    onEvent: (event: unknown) => void,
+    onClose: (info?: StreamCloseInfo) => void
+  ): () => void;
 }
 
 export interface HistoryEntry<View> {
@@ -52,7 +67,7 @@ export interface StoreHistory<View> {
 
 export interface StoreState<View> extends InteractionClientState<View> {
   lastReceipt: { actionId: string; summary: string } | null;
-  lastError: { actionId: string; code: string } | null;
+  lastError: { actionId: string; code: string; message?: string } | null;
   isTimeTraveling?: boolean;
 }
 
@@ -63,7 +78,7 @@ export interface InteractionStore<View> {
   disconnect(): void;
   /** Same typed-action path the chat/tool loop uses server-side. Resolves with ok flag. */
   dispatchAction(action: unknown, entityVersions?: { kind: string; id: string; version: number }[]): Promise<boolean>;
-  sendMessage(parts: unknown[]): Promise<boolean>;
+  sendMessage(parts: unknown[]): Promise<SendMessageResult>;
   runAssistant(): Promise<boolean>;
   /** History & Time-Travel */
   getHistory(): StoreHistory<View>;
@@ -119,6 +134,7 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
 
   const subs = new Set<() => void>();
   let closeStream: (() => void) | null = null;
+  let streamGeneration = 0;
   let stopped = false;
   let resnapshotting: Promise<void> | null = null;
   let resnapshotAgain = false;
@@ -220,7 +236,7 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
               revision: s.revision,
               sequence: Math.max(s.cursor, state.sequence),
               view: s.snapshot,
-              messages: s.messages ?? state.messages,
+              messages: s.messages ? mergeMessages(state.messages, s.messages) : state.messages,
             });
           }
         }
@@ -241,8 +257,21 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
   function open() {
     if (stopped) return;
     if (coordinator && !coordinator.isLeader()) return;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const gen = ++streamGeneration;
     closeStream?.();
-    closeStream = transport.openEvents(state.sequence, onServerEvent, onStreamClose);
+    closeStream = transport.openEvents(
+      state.sequence,
+      event => {
+        if (gen === streamGeneration) onServerEvent(event);
+      },
+      info => {
+        if (gen === streamGeneration) onStreamClose(info);
+      }
+    );
   }
 
   function onServerEvent(event: unknown) {
@@ -282,15 +311,28 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
     const finalDelay = Math.max(1, Math.round(capped * jitterFactor));
     reconnectAttempts++;
 
+    if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
+      timer = null;
       void resnapshot()
         .catch(() => undefined)
         .finally(open);
     }, finalDelay);
   }
 
-  function onStreamClose() {
-    if (!stopped) scheduleReopen();
+  function onStreamClose(info?: StreamCloseInfo) {
+    if (stopped) return;
+    if (coordinator && !coordinator.isLeader()) return;
+    if (info?.normal) {
+      reconnectAttempts = 0;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        open();
+      }, 0);
+      return;
+    }
+    scheduleReopen();
   }
 
   return {
@@ -310,9 +352,9 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
           kind: 'snapshot',
           workspaceId,
           revision: opts.initialRevision,
-          sequence: 0,
+          sequence: state.sequence,
           view: opts.initialView,
-          messages: [],
+          messages: state.messages,
         });
         open();
       } else {
@@ -324,16 +366,20 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
           kind: 'snapshot',
           workspaceId,
           revision: s.revision,
-          sequence: s.cursor,
+          sequence: Math.max(s.cursor, state.sequence),
           view: s.snapshot,
-          messages: s.messages ?? [],
+          messages: s.messages ? mergeMessages(state.messages, s.messages) : state.messages,
         });
         open();
       }
     },
     disconnect() {
       stopped = true;
-      if (timer) clearTimeout(timer);
+      streamGeneration += 1;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       closeStream?.();
       closeStream = null;
       coordinator?.destroy();
@@ -395,10 +441,12 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
         return true;
       } catch (e) {
         const code = e instanceof TransportError ? e.code : 'NETWORK';
-        if (code === 'CONFLICT' && opts.conflictResolution === 'rebase') {
+        let snapshottedOnConflict = false;
+        if ((code === 'CONFLICT' || code === 'STALE_WORKSPACE') && opts.conflictResolution === 'rebase') {
           try {
             await resnapshot();
-            let rebasedAction = action;
+            snapshottedOnConflict = true;
+            const rebasedAction = action;
             if (opts.plan) {
               opts.plan(liveView, action, {
                 actionId,
@@ -413,7 +461,7 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
               { actionId: retryActionId, workspaceId, expectedRevision: liveRevision, entityVersions, action: rebasedAction },
               retryActionId
             );
-            if (res.revision > liveRevision) {
+            if (res.revision > state.revision) {
               viewRevision = res.revision;
               recordViewAdvance(res.revision, res.snapshot, res.receipt.summary, action);
               set({
@@ -422,17 +470,26 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
                 view: res.snapshot,
                 sequence: Math.max(state.sequence, res.cursor),
                 pending: omit(state.pending, actionId),
-                lastReceipt: { actionId: retryActionId, summary: res.receipt.summary },
+                lastReceipt: { actionId, summary: res.receipt.summary },
                 lastError: null,
                 isTimeTraveling: false,
               });
-              return true;
+            } else {
+              set({
+                ...state,
+                view: res.snapshot ?? state.view,
+                sequence: Math.max(state.sequence, res.cursor),
+                pending: omit(state.pending, actionId),
+                lastReceipt: { actionId: retryActionId, summary: res.receipt.summary },
+                lastError: null,
+              });
             }
+            return true;
           } catch {
             // Rebase failed, continue to standard error handling
           }
         }
-        if (optimisticApplied) {
+        if (optimisticApplied && !snapshottedOnConflict) {
           set({
             ...priorState,
             pending: { ...priorState.pending, [actionId]: 'failed' },
@@ -442,20 +499,59 @@ export function createInteractionStore<View>(opts: InteractionStoreOptions<View>
           apply({ kind: 'request_failed', actionId });
           set({ ...state, lastError: { actionId, code } });
         }
-        if (code === 'CONFLICT') void resnapshot().catch(() => undefined);
+        if ((code === 'CONFLICT' || code === 'STALE_WORKSPACE') && !snapshottedOnConflict) {
+          void resnapshot().catch(() => undefined);
+        }
         return false;
       }
     },
     async sendMessage(parts) {
       const messageId = newId();
-      if (!transport.sendMessage) return false;
+      if (!transport.sendMessage) {
+        const err = { code: 'MESSAGE_TRANSPORT_UNAVAILABLE', message: 'MESSAGE_TRANSPORT_UNAVAILABLE' };
+        set({ ...state, lastError: { actionId: messageId, ...err } });
+        return { ok: false, error: err };
+      }
       try {
-        await transport.sendMessage({ id: messageId, parts }, messageId);
-        return true;
+        const res = await transport.sendMessage({ id: messageId, parts }, messageId);
+        const parsed = interactionMessageSchema.safeParse(res?.message);
+        const rawMsg = res?.message && typeof res.message === 'object' ? (res.message as Partial<InteractionMessage>) : undefined;
+        const acceptedMessage: InteractionMessage = parsed.success
+          ? parsed.data
+          : {
+              id: typeof rawMsg?.id === 'string' && rawMsg.id ? rawMsg.id : messageId,
+              role: rawMsg?.role === 'assistant' || rawMsg?.role === 'system' ? rawMsg.role : 'user',
+              parts: (Array.isArray(rawMsg?.parts) ? rawMsg.parts : parts) as MessagePart[],
+              sequence:
+                typeof rawMsg?.sequence === 'number' && rawMsg.sequence > 0
+                  ? rawMsg.sequence
+                  : typeof res?.cursor === 'number' && res.cursor > 0
+                  ? res.cursor
+                  : state.sequence + 1,
+              runId: typeof rawMsg?.runId === 'string' ? rawMsg.runId : null,
+            };
+        const nextMessages = state.messages.some(m => m.id === acceptedMessage.id)
+          ? state.messages.map(m => (m.id === acceptedMessage.id ? acceptedMessage : m))
+          : [...state.messages, acceptedMessage];
+        set({
+          ...state,
+          messages: nextMessages,
+          lastError: null,
+        });
+        return { ok: true, message: acceptedMessage };
       } catch (e) {
         const code = e instanceof TransportError ? e.code : 'NETWORK';
-        set({ ...state, lastError: { actionId: messageId, code } });
-        return false;
+        const status = e instanceof TransportError ? e.status : undefined;
+        let message = code;
+        if (e instanceof TransportError) {
+          if (e.message && e.message !== 'Internal error' && e.message !== 'Invalid request') {
+            message = e.message;
+          }
+        } else if (e instanceof Error && e.message && e.message !== 'Failed to fetch' && !/^network/i.test(e.message)) {
+          message = e.message;
+        }
+        set({ ...state, lastError: { actionId: messageId, code, message } });
+        return { ok: false, error: { code, message, ...(status !== undefined ? { status } : {}) } };
       }
     },
     async runAssistant() {

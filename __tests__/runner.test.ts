@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { tool } from 'ai';
+import { z } from 'zod';
 import { MemoryInteractionRepository } from '../src/runtime/memory.repository';
 import { computePayloadHash } from '../src/runtime/repository';
 import { runAssistantTurn } from '../src/runtime/runner';
@@ -152,9 +154,9 @@ describe('Generic Assistant Runner & Durable Replay', () => {
       leaseDurationMs: 60_000,
     });
 
-    // Run 1: Interrupted/crashes after step 1 tool commit
+    // Run 1: Worker/model crashes after step 1 tool commit completes
     let commitsCount = 0;
-    const toolsWithFailure = (deps: any) => {
+    const toolsWithTracking = (deps: any) => {
       const standardTools = createAgendaAiTools(deps);
       return {
         ...standardTools,
@@ -162,24 +164,18 @@ describe('Generic Assistant Runner & Durable Replay', () => {
           ...standardTools.set_meeting_title,
           execute: async (input: any) => {
             commitsCount += 1;
-            const out = await (standardTools.set_meeting_title as any).execute(input);
-            // Simulate crash after step 1 completion
-            throw new Error('CRASH_AFTER_STEP_1');
+            return (standardTools.set_meeting_title as any).execute(input);
           },
         },
       };
     };
 
-    const modelTurn1 = createScriptedModelAdapter([
-      {
-        toolCalls: [
-          {
-            toolName: 'set_meeting_title',
-            input: { title: 'First Interrupted Title' },
-          },
-        ],
+    const modelTurn1 = {
+      executeTurn: async (input: any) => {
+        await input.tools.set_meeting_title.execute({ title: 'First Interrupted Title' });
+        throw new Error('CRASH_AFTER_STEP_1');
       },
-    ]);
+    };
 
     await expect(
       runAssistantTurn({
@@ -188,7 +184,7 @@ describe('Generic Assistant Runner & Durable Replay', () => {
         repo,
         domain: agendaDomain,
         model: modelTurn1,
-        createTools: toolsWithFailure,
+        createTools: toolsWithTracking,
         runId: run.id,
         leaseToken,
       })
@@ -448,5 +444,259 @@ describe('Generic Assistant Runner & Durable Replay', () => {
         signal: controller.signal,
       })
     ).rejects.toThrow('RUN_ABORTED');
+  });
+
+  it('sends the newest 20 messages ending at triggeringMessageId to the model (P0 history slice)', async () => {
+    const repo = new MemoryInteractionRepository();
+    const wsId = crypto.randomUUID();
+    await repo.createWorkspace({
+      id: wsId,
+      ownerId: 'user-1',
+      domainId: 'agenda',
+      domainVersion: 1,
+      initialSnapshot: sampleAgenda,
+    });
+
+    let triggerMessageId = '';
+    for (let i = 1; i <= 25; i++) {
+      const role = i % 2 === 1 ? 'user' : 'assistant';
+      const id = crypto.randomUUID();
+      await repo.appendMessage({
+        workspaceId: wsId,
+        ownerId: 'user-1',
+        id,
+        role,
+        parts: [{ type: 'text', text: `Msg #${i}` }],
+        scheduleRun: false,
+      });
+      if (i === 25) triggerMessageId = id;
+    }
+
+    // Message #26 arrives after triggeringMessageId and must be excluded
+    await repo.appendMessage({
+      workspaceId: wsId,
+      ownerId: 'user-1',
+      id: crypto.randomUUID(),
+      role: 'user',
+      parts: [{ type: 'text', text: 'Msg #26 after trigger' }],
+      scheduleRun: false,
+    });
+
+    let seenMessages: string[] = [];
+    const res = await runAssistantTurn({
+      workspaceId: wsId,
+      ownerId: 'user-1',
+      repo,
+      domain: agendaDomain,
+      triggeringMessageId: triggerMessageId,
+      model: {
+        executeTurn: async ({ messages }) => {
+          seenMessages = messages.map(m => m.content);
+          return { text: 'Handled #25', stepsCount: 1 };
+        },
+      },
+      createTools: () => ({}),
+    });
+
+    expect(res.success).toBe(true);
+    expect(seenMessages).toHaveLength(20);
+    expect(seenMessages[0]).toBe('Msg #6');
+    expect(seenMessages[19]).toBe('Msg #25');
+    expect(seenMessages).not.toContain('Msg #1');
+    expect(seenMessages).not.toContain('Msg #26 after trigger');
+  });
+
+  it('returns non-fatal tool errors to the model as structured results without crashing the run', async () => {
+    const repo = new MemoryInteractionRepository();
+    const wsId = crypto.randomUUID();
+    await repo.createWorkspace({
+      id: wsId,
+      ownerId: 'user-1',
+      domainId: 'agenda',
+      domainVersion: 1,
+      initialSnapshot: sampleAgenda,
+    });
+
+    const appended = await repo.appendMessage({
+      workspaceId: wsId,
+      ownerId: 'user-1',
+      id: crypto.randomUUID(),
+      role: 'user',
+      parts: [{ type: 'text', text: 'Edit missing item and update title' }],
+    });
+    const leaseToken = 'lease-resilient';
+    await repo.claimRun({ workspaceId: wsId, leaseOwner: 'worker', leaseToken, leaseDurationMs: 60_000 });
+
+    const { MockLanguageModelV4 } = await import('../src/testkit/mock-model');
+    let step = 0;
+    let capturedPromptOnStep2: unknown[] = [];
+    const defaultUsage = {
+      inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+      outputTokens: { total: 10, text: 10, reasoning: 0 },
+    };
+
+    const aiModel = new MockLanguageModelV4({
+      doGenerate: async (opts: any) => {
+        step += 1;
+        if (step === 1) {
+          return {
+            content: [
+              {
+                type: 'tool-call',
+                toolCallId: 'tc-fail',
+                toolName: 'failing_tool',
+                input: JSON.stringify({ itemId: 'missing' }),
+              },
+            ],
+            finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+            usage: defaultUsage,
+            warnings: [],
+          };
+        }
+        capturedPromptOnStep2 = opts.prompt;
+        return {
+          content: [{ type: 'text', text: 'That item was not found; let me know which item to edit.' }],
+          finishReason: { unified: 'stop', raw: 'stop' },
+          usage: defaultUsage,
+          warnings: [],
+        };
+      },
+    });
+
+    const res = await runAssistantTurn({
+      workspaceId: wsId,
+      ownerId: 'user-1',
+      repo,
+      domain: agendaDomain,
+      model: createAiSdkModelAdapter(aiModel),
+      runId: appended.run!.id,
+      leaseToken,
+      createTools: deps => ({
+        failing_tool: tool({
+          description: 'Fails with domain error',
+          inputSchema: z.object({ itemId: z.string() }),
+          execute: async (input: any) =>
+            deps.onToolStep!('failing_tool', input, async () => {
+              throw new Error('ITEM_NOT_FOUND');
+            }),
+        }),
+      }),
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.text).toBe('That item was not found; let me know which item to edit.');
+    expect(JSON.stringify(capturedPromptOnStep2)).toContain('ITEM_NOT_FOUND');
+
+    const steps = await repo.listSteps({ runId: appended.run!.id });
+    const toolStep = steps.find(s => s.kind === 'tool_call' && s.toolName === 'failing_tool');
+    expect(toolStep?.state).toBe('failed');
+    expect(toolStep?.result).toMatchObject({
+      ok: false,
+      success: false,
+      isError: true,
+      code: 'ITEM_NOT_FOUND',
+    });
+  });
+
+  it('persists a plain-language fallback reply when a turn finishes with empty text after a tool failure', async () => {
+    const repo = new MemoryInteractionRepository();
+    const wsId = crypto.randomUUID();
+    await repo.createWorkspace({
+      id: wsId,
+      ownerId: 'user-1',
+      domainId: 'agenda',
+      domainVersion: 1,
+      initialSnapshot: sampleAgenda,
+    });
+    await repo.appendMessage({
+      workspaceId: wsId,
+      ownerId: 'user-1',
+      id: crypto.randomUUID(),
+      role: 'user',
+      parts: [{ type: 'text', text: 'Try updating pinned item' }],
+    });
+
+    const aiModel = createScriptedLanguageModel([
+      {
+        toolCalls: [{ toolName: 'broken_tool', input: {} }],
+      },
+    ]);
+
+    const res = await runAssistantTurn({
+      workspaceId: wsId,
+      ownerId: 'user-1',
+      repo,
+      domain: agendaDomain,
+      model: createAiSdkModelAdapter(aiModel),
+      maxSteps: 1,
+      createTools: deps => ({
+        broken_tool: tool({
+          description: 'Throws raw error code',
+          inputSchema: z.object({}),
+          execute: async () =>
+            deps.onToolStep!('broken_tool', {}, async () => {
+              throw new Error('STALE_ENTITY');
+            }),
+        }),
+      }),
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.assistantMessageId).toBeTruthy();
+    expect(res.text.length).toBeGreaterThan(10);
+    expect(res.text).not.toContain('STALE_ENTITY');
+
+    const messages = await repo.listMessages({ workspaceId: wsId, ownerId: 'user-1' });
+    expect(messages).toHaveLength(2);
+    expect(messages[1]?.role).toBe('assistant');
+    expect((messages[1]?.parts[0] as { text: string }).text).toBe(res.text);
+  });
+
+  it('aborts immediately on fatal RUN_CANCELED and LEASE_LOST tool errors without persisting a fallback reply', async () => {
+    for (const fatalCode of ['RUN_CANCELED', 'LEASE_LOST', 'FENCE_EXPIRED']) {
+      const repo = new MemoryInteractionRepository();
+      const wsId = crypto.randomUUID();
+      await repo.createWorkspace({
+        id: wsId,
+        ownerId: 'user-1',
+        domainId: 'agenda',
+        domainVersion: 1,
+        initialSnapshot: sampleAgenda,
+      });
+      await repo.appendMessage({
+        workspaceId: wsId,
+        ownerId: 'user-1',
+        id: crypto.randomUUID(),
+        role: 'user',
+        parts: [{ type: 'text', text: 'Run fatal tool' }],
+      });
+
+      const aiModel = createScriptedLanguageModel([
+        { toolCalls: [{ toolName: 'fatal_tool', input: {} }] },
+        { text: 'Should never reach step 2' },
+      ]);
+
+      await expect(
+        runAssistantTurn({
+          workspaceId: wsId,
+          ownerId: 'user-1',
+          repo,
+          domain: agendaDomain,
+          model: createAiSdkModelAdapter(aiModel),
+          createTools: () => ({
+            fatal_tool: tool({
+              description: 'Throws fatal error',
+              inputSchema: z.object({}),
+              execute: async () => {
+                throw new Error(fatalCode);
+              },
+            }),
+          }),
+        })
+      ).rejects.toThrow(fatalCode);
+
+      const messages = await repo.listMessages({ workspaceId: wsId, ownerId: 'user-1' });
+      expect(messages).toHaveLength(1);
+    }
   });
 });

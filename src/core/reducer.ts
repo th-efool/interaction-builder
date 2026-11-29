@@ -18,6 +18,29 @@ export type InteractionClientEvent<View = unknown> =
   | { kind: 'request_failed'; actionId: string }
   | { kind: 'connection'; value: InteractionClientState['connection'] };
 
+export function mergeMessages(
+  existing: InteractionMessage[],
+  incoming: InteractionMessage[]
+): InteractionMessage[] {
+  if (existing.length === 0) return incoming;
+  if (incoming.length === 0) return existing;
+  const incomingById = new Map(incoming.map(m => [m.id, m]));
+  const merged: InteractionMessage[] = [];
+  const seen = new Set<string>();
+  for (const msg of existing) {
+    merged.push(incomingById.get(msg.id) ?? msg);
+    seen.add(msg.id);
+  }
+  for (const msg of incoming) {
+    if (!seen.has(msg.id)) {
+      merged.push(msg);
+      seen.add(msg.id);
+    }
+  }
+  merged.sort((a, b) => a.sequence - b.sequence);
+  return merged;
+}
+
 export function reduceInteraction<View>(
   state: InteractionClientState<View>,
   input: InteractionClientEvent<View>
@@ -29,7 +52,7 @@ export function reduceInteraction<View>(
       revision: input.revision,
       sequence: input.sequence,
       view: input.view,
-      messages: input.messages,
+      messages: mergeMessages(state.messages, input.messages),
       connection: 'live',
     };
   }
@@ -53,23 +76,25 @@ export function reduceInteraction<View>(
   }
   if (event.type === 'message.accepted' && (event.payload as { message?: InteractionMessage })?.message) {
     const msg = (event.payload as { message: InteractionMessage }).message;
-    const messages = state.messages.some(m => m.id === msg.id) ? state.messages : [...state.messages, msg];
-    return { ...state, sequence: event.sequence, messages };
+    const messages = state.messages.some(m => m.id === msg.id)
+      ? state.messages.map(m => (m.id === msg.id ? msg : m))
+      : [...state.messages, msg];
+    return { ...state, sequence: event.sequence, messages, connection: 'live' };
   }
   if (event.type === 'workspace.committed' && event.revision !== undefined) {
     const payload = event.payload as { snapshot?: View; patch?: import('./patch').JsonPatch } | undefined;
     if (payload?.patch && state.view) {
       try {
         const nextView = applyJsonPatch(state.view, payload.patch);
-        return { ...state, sequence: event.sequence, revision: event.revision, view: nextView };
+        return { ...state, sequence: event.sequence, revision: event.revision, view: nextView, connection: 'live' };
       } catch {
         // Fall back to snapshot if patch application fails
       }
     }
     if (payload?.snapshot !== undefined) {
-      return { ...state, sequence: event.sequence, revision: event.revision, view: payload.snapshot };
+      return { ...state, sequence: event.sequence, revision: event.revision, view: payload.snapshot, connection: 'live' };
     }
-    return { ...state, sequence: event.sequence, revision: event.revision };
+    return { ...state, sequence: event.sequence, revision: event.revision, connection: 'live' };
   }
-  return { ...state, sequence: event.sequence };
+  return { ...state, sequence: event.sequence, connection: 'live' };
 }

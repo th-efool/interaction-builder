@@ -131,4 +131,52 @@ describe('HTTP & SSE Transport', () => {
     expect(received[0]).toEqual({ sequence: 3, type: 'eof.test' });
     expect(closed).toBe(true);
   });
+
+  it('passes normal close info on clean SSE EOF and abnormal close info on reader error, and preserves server error messages', async () => {
+    let closeInfo: { normal?: boolean; error?: unknown } | undefined;
+    const cleanStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(': hb\n\n'));
+        controller.close();
+      },
+    });
+    parseSseStream(cleanStream, () => undefined, info => {
+      closeInfo = info;
+    });
+    await new Promise(r => setTimeout(r, 30));
+    expect(closeInfo).toEqual({ normal: true });
+
+    let errInfo: { normal?: boolean; error?: unknown } | undefined;
+    const brokenStream = new ReadableStream<Uint8Array>({
+      pull() {
+        throw new Error('SOCKET_RESET');
+      },
+    });
+    parseSseStream(brokenStream, () => undefined, info => {
+      errInfo = info;
+    });
+    await new Promise(r => setTimeout(r, 30));
+    expect(errInfo?.normal).toBe(false);
+    expect((errInfo?.error as Error)?.message).toBe('SOCKET_RESET');
+
+    const transport = createHttpTransport({
+      baseUrl: '/api/interaction/v1',
+      workspaceId: 'ws-1',
+      fetch: (async () =>
+        new Response(
+          JSON.stringify({
+            code: 'MESSAGE_QUEUE_FULL',
+            message: 'Five messages are waiting. Retry after one is handled.',
+          }),
+          { status: 429, headers: { 'content-type': 'application/json' } }
+        )) as typeof fetch,
+    });
+    await expect(
+      transport.sendMessage!({ id: 'm1', parts: [{ type: 'text', text: 'hi' }] }, 'm1')
+    ).rejects.toMatchObject({
+      status: 429,
+      code: 'MESSAGE_QUEUE_FULL',
+      message: 'Five messages are waiting. Retry after one is handled.',
+    });
+  });
 });

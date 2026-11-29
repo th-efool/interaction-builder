@@ -1,5 +1,61 @@
 // src/adapters/ai/index.ts
 import { generateText, streamText, stepCountIs } from "ai";
+
+// src/runtime/runner.ts
+var JOURNAL_ERROR_SYMBOL = /* @__PURE__ */ Symbol.for("interaction-builder.journal-error");
+function isJournalInfrastructureError(err) {
+  return Boolean(err && typeof err === "object" && err[JOURNAL_ERROR_SYMBOL] === true);
+}
+var FATAL_RUN_ERROR_CODES = /* @__PURE__ */ new Set([
+  "RUN_CANCELED",
+  "RUN_ABORTED",
+  "LEASE_LOST",
+  "FENCE_EXPIRED",
+  "DIVERGENT_REPLAY"
+]);
+function isFatalRunError(err, signal, depth = 0) {
+  if (signal?.aborted) return true;
+  if (isJournalInfrastructureError(err)) return true;
+  if (!err || depth > 3) return false;
+  const name = err instanceof Error ? err.name : typeof err?.name === "string" ? err.name : "";
+  if (name === "AbortError") return true;
+  const code = typeof err?.code === "string" ? err.code : "";
+  if (code && FATAL_RUN_ERROR_CODES.has(code)) return true;
+  const message = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  if (message && (FATAL_RUN_ERROR_CODES.has(message) || message.startsWith("DIVERGENT_REPLAY"))) {
+    return true;
+  }
+  if (typeof err === "object" && "cause" in err) {
+    const cause = err.cause;
+    if (cause && cause !== err) {
+      return isFatalRunError(cause, signal, depth + 1);
+    }
+  }
+  return false;
+}
+function isStructuredToolFailure(value) {
+  if (!value || typeof value !== "object") return false;
+  const record = value;
+  return record.ok === false || record.success === false || record.isError === true;
+}
+function toStructuredToolError(toolName, err) {
+  const rawCode = typeof err?.code === "string" ? err.code : "";
+  const rawMessage = err instanceof Error ? err.message : typeof err === "string" ? err : "Tool execution failed";
+  const isZod = err instanceof Error && (err.name === "ZodError" || Array.isArray(err.issues));
+  const code = rawCode || (isZod ? "VALIDATION_ERROR" : /^[A-Z][A-Z0-9_]+$/.test(rawMessage) ? rawMessage : "TOOL_EXECUTION_ERROR");
+  const message = rawMessage || code;
+  return {
+    ok: false,
+    success: false,
+    isError: true,
+    toolName,
+    code,
+    error: message,
+    message
+  };
+}
+
+// src/adapters/ai/index.ts
 function createAiSdkModelAdapter(model, options) {
   return {
     async executeTurn(input) {
@@ -8,6 +64,7 @@ function createAiSdkModelAdapter(model, options) {
         content: m.content
       }));
       let fatalToolError = null;
+      let hadToolError = false;
       const ac = new AbortController();
       const abortSignal = AbortSignal.any([
         ac.signal,
@@ -25,12 +82,20 @@ function createAiSdkModelAdapter(model, options) {
               options?.onToolCallStart?.(name, context?.toolCallId);
               try {
                 const out = await origExecute(args, context);
+                if (isStructuredToolFailure(out)) {
+                  hadToolError = true;
+                }
                 options?.onToolCallEnd?.(name, context?.toolCallId);
                 return out;
               } catch (err) {
-                fatalToolError = err;
-                ac.abort(err);
-                throw err;
+                if (isFatalRunError(err, abortSignal)) {
+                  fatalToolError = err;
+                  ac.abort(err);
+                  throw err;
+                }
+                hadToolError = true;
+                options?.onToolCallEnd?.(name, context?.toolCallId);
+                return toStructuredToolError(name, err);
               }
             }
           };
@@ -59,6 +124,7 @@ function createAiSdkModelAdapter(model, options) {
           return {
             text: fullText,
             stepsCount: steps?.length ?? 1,
+            ...hadToolError ? { hadToolError: true } : {},
             usage: streamUsage ? {
               promptTokens: streamUsage.promptTokens ?? streamUsage.inputTokens?.total,
               completionTokens: streamUsage.completionTokens ?? streamUsage.outputTokens?.total,
@@ -92,6 +158,7 @@ function createAiSdkModelAdapter(model, options) {
       return {
         text: result.text,
         stepsCount: result.steps?.length ?? 1,
+        ...hadToolError ? { hadToolError: true } : {},
         usage: resUsage ? {
           promptTokens: resUsage.promptTokens ?? resUsage.inputTokens?.total,
           completionTokens: resUsage.completionTokens ?? resUsage.outputTokens?.total,

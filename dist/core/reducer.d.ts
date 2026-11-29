@@ -28,5 +28,6 @@ export type InteractionClientEvent<View = unknown> = {
     kind: 'connection';
     value: InteractionClientState['connection'];
 };
+export declare function mergeMessages(existing: InteractionMessage[], incoming: InteractionMessage[]): InteractionMessage[];
 export declare function reduceInteraction<View>(state: InteractionClientState<View>, input: InteractionClientEvent<View>): InteractionClientState<View>;
 //# sourceMappingURL=reducer.d.ts.map

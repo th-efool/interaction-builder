@@ -242,6 +242,25 @@ function invertJsonPatch(doc, patch) {
 }
 
 // src/core/reducer.ts
+function mergeMessages(existing, incoming) {
+  if (existing.length === 0) return incoming;
+  if (incoming.length === 0) return existing;
+  const incomingById = new Map(incoming.map((m) => [m.id, m]));
+  const merged = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const msg of existing) {
+    merged.push(incomingById.get(msg.id) ?? msg);
+    seen.add(msg.id);
+  }
+  for (const msg of incoming) {
+    if (!seen.has(msg.id)) {
+      merged.push(msg);
+      seen.add(msg.id);
+    }
+  }
+  merged.sort((a, b) => a.sequence - b.sequence);
+  return merged;
+}
 function reduceInteraction(state, input) {
   if (input.kind === "snapshot") {
     if (input.workspaceId !== state.workspaceId) return state;
@@ -250,7 +269,7 @@ function reduceInteraction(state, input) {
       revision: input.revision,
       sequence: input.sequence,
       view: input.view,
-      messages: input.messages,
+      messages: mergeMessages(state.messages, input.messages),
       connection: "live"
     };
   }
@@ -273,24 +292,24 @@ function reduceInteraction(state, input) {
   }
   if (event.type === "message.accepted" && event.payload?.message) {
     const msg = event.payload.message;
-    const messages = state.messages.some((m) => m.id === msg.id) ? state.messages : [...state.messages, msg];
-    return { ...state, sequence: event.sequence, messages };
+    const messages = state.messages.some((m) => m.id === msg.id) ? state.messages.map((m) => m.id === msg.id ? msg : m) : [...state.messages, msg];
+    return { ...state, sequence: event.sequence, messages, connection: "live" };
   }
   if (event.type === "workspace.committed" && event.revision !== void 0) {
     const payload = event.payload;
     if (payload?.patch && state.view) {
       try {
         const nextView = applyJsonPatch(state.view, payload.patch);
-        return { ...state, sequence: event.sequence, revision: event.revision, view: nextView };
+        return { ...state, sequence: event.sequence, revision: event.revision, view: nextView, connection: "live" };
       } catch {
       }
     }
     if (payload?.snapshot !== void 0) {
-      return { ...state, sequence: event.sequence, revision: event.revision, view: payload.snapshot };
+      return { ...state, sequence: event.sequence, revision: event.revision, view: payload.snapshot, connection: "live" };
     }
-    return { ...state, sequence: event.sequence, revision: event.revision };
+    return { ...state, sequence: event.sequence, revision: event.revision, connection: "live" };
   }
-  return { ...state, sequence: event.sequence };
+  return { ...state, sequence: event.sequence, connection: "live" };
 }
 
 // src/core/progress-ux.ts
@@ -749,6 +768,7 @@ export {
   invertJsonPatch,
   isAnchoredBubbleAtConversationEnd,
   isSupportedProtocolVersion,
+  mergeMessages,
   messagePartSchema,
   pickDeterministic,
   pickStepCount,

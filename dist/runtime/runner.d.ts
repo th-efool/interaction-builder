@@ -14,12 +14,26 @@ export interface InteractionModelTurnInput {
 export interface InteractionModelTurnOutput {
     text: string;
     stepsCount: number;
+    hadToolError?: boolean;
     usage?: {
         promptTokens?: number;
         completionTokens?: number;
         totalTokens?: number;
     };
 }
+export interface StructuredToolErrorResult {
+    ok: false;
+    success: false;
+    isError: true;
+    toolName: string;
+    code: string;
+    error: string;
+    message: string;
+}
+export declare function isJournalInfrastructureError(err: unknown): boolean;
+export declare function isFatalRunError(err: unknown, signal?: AbortSignal, depth?: number): boolean;
+export declare function isStructuredToolFailure(value: unknown): boolean;
+export declare function toStructuredToolError(toolName: string, err: unknown): StructuredToolErrorResult;
 export interface InteractionModelAdapter {
     executeTurn(input: InteractionModelTurnInput): Promise<InteractionModelTurnOutput>;
 }

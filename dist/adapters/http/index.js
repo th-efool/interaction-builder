@@ -22,7 +22,10 @@ async function streamEvents(h, ownerId, workspaceId, after, opts = {}) {
     async start(controller) {
       const started = Date.now();
       let lastBeat = started;
-      const send = (s) => controller.enqueue(enc.encode(s));
+      let streamError = null;
+      const send = (s) => {
+        if (!closed) controller.enqueue(enc.encode(s));
+      };
       const close = () => {
         if (!closed) {
           closed = true;
@@ -56,12 +59,29 @@ async function streamEvents(h, ownerId, workspaceId, after, opts = {}) {
           await new Promise((r) => setTimeout(r, pollMs));
           if (closed) break;
           const next = await h.getEvents(ownerId, workspaceId, cursor);
-          if (next.status !== 200) break;
+          if (next.status !== 200) {
+            if (!closed && !signal?.aborted) {
+              streamError = new Error(`SSE_UPSTREAM_${next.status}`);
+            }
+            break;
+          }
           batch = next.body.events;
+        }
+      } catch (err2) {
+        if (!closed && !signal?.aborted) {
+          streamError = err2;
         }
       } finally {
         if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-        close();
+        if (streamError && !closed && !signal?.aborted) {
+          closed = true;
+          try {
+            controller.error(streamError);
+          } catch {
+          }
+        } else {
+          close();
+        }
       }
     },
     cancel() {
