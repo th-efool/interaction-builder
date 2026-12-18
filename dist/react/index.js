@@ -210,6 +210,7 @@ function reduceInteraction(state, input) {
     return { ...state, sequence: event.sequence, messages, connection: "live" };
   }
   if (event.type === "workspace.committed" && event.revision !== void 0) {
+    if (event.revision <= state.revision) return { ...state, sequence: event.sequence, connection: "live" };
     const payload = event.payload;
     if (payload?.patch && state.view) {
       try {
