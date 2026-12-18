@@ -82,6 +82,8 @@ export function reduceInteraction<View>(
     return { ...state, sequence: event.sequence, messages, connection: 'live' };
   }
   if (event.type === 'workspace.committed' && event.revision !== undefined) {
+    // Replayed history (e.g. after a reload seeded with the current snapshot) must never roll the view back.
+    if (event.revision <= state.revision) return { ...state, sequence: event.sequence, connection: 'live' };
     const payload = event.payload as { snapshot?: View; patch?: import('./patch').JsonPatch } | undefined;
     if (payload?.patch && state.view) {
       try {

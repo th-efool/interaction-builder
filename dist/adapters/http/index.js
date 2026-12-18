@@ -13,7 +13,8 @@ data: ${JSON.stringify(e)}
 async function streamEvents(h, ownerId, workspaceId, after, opts = {}) {
   const first = await h.getEvents(ownerId, workspaceId, after);
   if (first.status !== 200) return new Response(JSON.stringify(first.body), { status: first.status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
-  const { pollMs = 150, maxMs = 25e3, heartbeatMs = 1e4, signal } = opts;
+  const { pollMs = 150, maxPollMs = 2e3, maxMs = 25e3, heartbeatMs = 1e4, signal } = opts;
+  let delay = pollMs;
   const enc = new TextEncoder();
   let cursor = after;
   let closed = false;
@@ -51,12 +52,13 @@ async function streamEvents(h, ownerId, workspaceId, after, opts = {}) {
             send(frame(e));
             cursor = e.sequence;
           }
+          delay = batch.length > 0 ? pollMs : Math.min(Math.max(maxPollMs, pollMs), Math.round(delay * 1.5));
           if (Date.now() - lastBeat >= heartbeatMs) {
             send(": hb\n\n");
             lastBeat = Date.now();
           }
           if (Date.now() - started >= maxMs) break;
-          await new Promise((r) => setTimeout(r, pollMs));
+          await new Promise((r) => setTimeout(r, Math.min(delay, Math.max(0, maxMs - (Date.now() - started)))));
           if (closed) break;
           const next = await h.getEvents(ownerId, workspaceId, cursor);
           if (next.status !== 200) {

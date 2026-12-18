@@ -3,8 +3,10 @@ import type { createInteractionHandlers } from './handlers';
 type Handlers = ReturnType<typeof createInteractionHandlers>;
 
 export interface SseOptions {
-  /** Poll cadence for new committed events. */
+  /** Poll cadence right after activity. */
   pollMs?: number;
+  /** Idle polls back off (x1.5) to this cadence; any event snaps back to pollMs. Keeps idle tabs cheap. */
+  maxPollMs?: number;
   /** Close after this long; client reconnects with Last-Event-ID (bounded streams). */
   maxMs?: number;
   heartbeatMs?: number;
@@ -28,7 +30,8 @@ export async function streamEvents(h: Handlers, ownerId: string, workspaceId: st
   const first = await h.getEvents(ownerId, workspaceId, after);
   if (first.status !== 200) return new Response(JSON.stringify(first.body), { status: first.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
 
-  const { pollMs = 150, maxMs = 25_000, heartbeatMs = 10_000, signal } = opts;
+  const { pollMs = 150, maxPollMs = 2_000, maxMs = 25_000, heartbeatMs = 10_000, signal } = opts;
+  let delay = pollMs;
   const enc = new TextEncoder();
   let cursor = after;
   let closed = false;
@@ -56,9 +59,10 @@ export async function streamEvents(h: Handlers, ownerId: string, workspaceId: st
       try {
         while (!closed) {
           for (const e of batch) { send(frame(e)); cursor = e.sequence; }
+          delay = batch.length > 0 ? pollMs : Math.min(Math.max(maxPollMs, pollMs), Math.round(delay * 1.5));
           if (Date.now() - lastBeat >= heartbeatMs) { send(': hb\n\n'); lastBeat = Date.now(); }
           if (Date.now() - started >= maxMs) break;
-          await new Promise(r => setTimeout(r, pollMs));
+          await new Promise(r => setTimeout(r, Math.min(delay, Math.max(0, maxMs - (Date.now() - started)))));
           if (closed) break;
           const next = await h.getEvents(ownerId, workspaceId, cursor);
           if (next.status !== 200) {
